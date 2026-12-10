@@ -40,6 +40,26 @@ Behavior:
   signal), duration in ms, and the `timed_out` / `truncated` flags. A non-zero
   exit code is **not** an MCP error; a spawn failure is.
 
+## Why one tool, and why bash
+
+- **It rides the model's training distribution.** Instead of making the model
+  interpret 30 bespoke tool schemas, shell-mcp leans on what the model has
+  already been drilled on in pretraining and RL: bash and the standard CLI
+  toolbox (`rg`, `jq`, `tmux`, `systemd-run --user`, …). Accuracy and speed
+  both jump when the interface is the one the model already knows best.
+- **Composability is on another level.** A dedicated toolset turns
+  "search → read → transform → verify" into several round trips. A single
+  shell compresses that into one turn of pipes and one-liners. Long-lived
+  processes are likewise delegated to systemd or tmux instead of a bespoke
+  session manager, which fits how the OS already operates them.
+- **The tool refuses to act smart.** Thick abstractions that cut commands off
+  at 3 seconds, mix stdout and stderr, or swallow the exit code become a
+  handicap for a strong model. shell-mcp stays a thin primitive: stdout,
+  stderr and the exit code pass through transparently (up to a 16 MiB
+  retention floor), so control stays 100% with the model. Avoiding huge
+  outputs is the caller's job — narrow with `head` or `rg` — and that
+  separation of responsibilities is deliberate.
+
 ## Measured comparison with Desktop Commander
 
 Tested side by side on the same machine (`s0u7a-optiplex3060`), running an
