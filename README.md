@@ -109,7 +109,7 @@ transport は Streamable HTTP で stateless。アイコンは `/icon.svg` と `/
 - `GET /.well-known/oauth-authorization-server` — Authorization Server Metadata。
 - `POST /register` — 動的クライアント登録（DCR、RFC 7591）。
 - `GET /authorize` — オーナーパスワードを聞くフォームを表示。`POST /authorize` で検証して、認可コードつきでリダイレクトする（コードは10分・単回・PKCE 紐づけ）。
-- `POST /token` — `authorization_code`（PKCE S256／plain）と `refresh_token`（ローテーション）のグラント。アクセストークンの寿命は1時間。
+- `POST /token` — `authorization_code`（PKCE S256／plain）と `refresh_token`（ローテーション）のグラント。アクセストークンの寿命は既定30日（`SHELL_MCP_ACCESS_TOKEN_TTL_SECS`）。
 
 Web 側の経路に**固定クレデンシャルは存在しない**。事前に用意した `client_id` / `client_secret` は無いし、要らない。Gemini みたいな Web クライアントは接続時に DCR で自分を動的登録して、認可コード＋PKCE フローで入り、refresh token はローテーションする。
 
