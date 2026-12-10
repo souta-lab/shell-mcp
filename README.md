@@ -1,135 +1,100 @@
 # shell-mcp
 
-A deliberately minimal MCP (Model Context Protocol) server written in Rust.
-It exposes **exactly one tool**, `run_shell`, over Streamable HTTP, and it is
-usable both from the **web version of Gemini** (gemini.google.com custom
-connectors, via OAuth 2.1 + Dynamic Client Registration) and from CLI clients
-such as Gemini CLI, Antigravity (`agy`) and Claude (via a static Bearer token).
+> English version: [README.en.md](README.en.md)
 
-## ⚠️ Maximum permissions, by design
+Rust で書いた、わざと最小にした MCP（Model Context Protocol）サーバ。
 
-`run_shell` executes arbitrary shell commands with the **full OS permissions
-of the server process**. There is **no allowlist, no sandbox, and no
-confirmation step** — that is the point of this project. Treat access to this
-endpoint as equivalent to shell access to the host:
+ツールは **`run_shell` 1個だけ**。transport は Streamable HTTP。
+[Web 版 Gemini](https://gemini.google.com) のカスタムコネクタからも使えるし（OAuth 2.1 + 動的クライアント登録つき）、Gemini CLI や Antigravity（`agy`）、Claude みたいな CLI クライアントからも静的 Bearer トークンで叩ける。
 
-- Never expose it to the open internet without TLS and the token/OAuth
-  protection below (a reverse proxy or a tunnel such as Cloudflare Tunnel /
-  Tailscale Funnel is recommended).
-- Anyone who can call the tool can read, write and delete anything the
-  server's user account can.
+Desktop Commander の代替として作ったやつ。
 
-## The one tool: `run_shell`
+## ⚠️ 最初からフル権限
 
-| Input       | Required | Description                                                                 |
-|-------------|----------|-----------------------------------------------------------------------------|
-| `command`   | yes      | Command string to execute.                                                  |
-| `shell`     | no       | Shell executable/path. Defaults to `$SHELL` or `/bin/bash`. POSIX shells run as `<shell> -c <command>`; `pwsh`/`powershell` use `-Command`; `cmd.exe` uses `/C`. |
-| `cwd`       | no       | Working directory. Defaults to the server process working directory.        |
-| `env`       | no       | Object of string environment variables, merged over the inherited environment. |
-| `timeoutMs` | no       | Timeout in milliseconds (default: `SHELL_MCP_DEFAULT_TIMEOUT_MS` or 120000). `0` means no timeout. There is no hard maximum. |
+`run_shell` は、サーバプロセスの OS 権限そのままで任意のシェルコマンドを実行する。
 
-Behavior:
+**allowlist なし、sandbox なし、確認ステップなし。** それがこのプロジェクトの設計そのもの。
 
-- The command runs in its own process group (`setsid`); on timeout the whole
-  process tree is killed (`killpg` + `SIGKILL`).
-- stdout and stderr are captured separately. Up to 16 MiB per stream is
-  retained; beyond that output is drained and discarded and the result is
-  marked `truncated` (the command is *not* killed for producing output).
-- The result is a text block containing stdout, stderr, the exit code (or
-  signal), duration in ms, and the `timed_out` / `truncated` flags. A non-zero
-  exit code is **not** an MCP error; a spawn failure is.
+だから前提はこれだけ。
 
-## Why one tool, and why bash
+- このエンドポイントにアクセスできる = ホストのシェルを持ってるのと同じ。そう扱うこと。
+- TLS とトークン／OAuth の保護なしにインターネットへ直で晒さない。リバースプロキシかトンネル（Cloudflare Tunnel / Tailscale Funnel）越しがおすすめ。
+- ツールを呼べる人は、サーバのユーザーアカウントができることを全部できる。読みも書きも削除も。
 
-- **It rides the model's training distribution.** Instead of making the model
-  interpret 30 bespoke tool schemas, shell-mcp leans on what the model has
-  already been drilled on in pretraining and RL: bash and the standard CLI
-  toolbox (`rg`, `jq`, `tmux`, `systemd-run --user`, …). Accuracy and speed
-  both jump when the interface is the one the model already knows best.
-- **Composability is on another level.** A dedicated toolset turns
-  "search → read → transform → verify" into several round trips. A single
-  shell compresses that into one turn of pipes and one-liners. Long-lived
-  processes are likewise delegated to systemd or tmux instead of a bespoke
-  session manager, which fits how the OS already operates them.
-- **The tool refuses to act smart.** Thick abstractions that cut commands off
-  at 3 seconds, mix stdout and stderr, or swallow the exit code become a
-  handicap for a strong model. shell-mcp stays a thin primitive: stdout,
-  stderr and the exit code pass through transparently (up to a 16 MiB
-  retention floor), so control stays 100% with the model. Avoiding huge
-  outputs is the caller's job — narrow with `head` or `rg` — and that
-  separation of responsibilities is deliberate.
+## ツールは `run_shell` 1個だけ
 
-## Measured comparison with Desktop Commander
+| 引数 | 必須 | 説明 |
+|------|------|------|
+| `command` | yes | 実行するコマンド文字列。 |
+| `shell` | no | シェルの実行ファイル／パス。既定は `$SHELL` か `/bin/bash`。POSIX シェルは `<shell> -c <command>` で実行、`pwsh`／`powershell` は `-Command`、`cmd.exe` は `/C`。 |
+| `cwd` | no | 作業ディレクトリ。既定はサーバプロセスの作業ディレクトリ。 |
+| `env` | no | 環境変数のオブジェクト（文字列→文字列）。継承した環境の上にマージされる。 |
+| `timeoutMs` | no | タイムアウト（ミリ秒）。既定は `SHELL_MCP_DEFAULT_TIMEOUT_MS` か 120000。`0` は無制限。上限はない。 |
 
-Tested side by side on the same machine (`s0u7a-optiplex3060`), running an
-environment check, an error-output + exit-code check (exit code `42`), and a
-4-second wait command against both servers at the same time:
+挙動はこう。
 
-| Aspect | shell-mcp | Desktop Commander |
-|--------|-----------|-------------------|
-| Output structure | stdout and stderr fully separated | stdout and stderr mixed together |
-| Exit code | Returned explicitly (`42` came back exactly) | Not returned (success/failure is ambiguous) |
-| Commands over ~3s | Completes in one call when `timeoutMs` is set (the 4s command took a single round trip) | Cut off at ~3s; the result has to be fetched again in extra round trips |
-| Execution environment | `cwd` and `env` are direct parameters | Not specifiable (needs `cd` / variable definitions in every command) |
-| Overhead / token cost | ~1–2 ms per call; one tiny tool definition, nothing to deliberate over | ~20 ms per call; many tools with long descriptions |
-| Extras | Shell execution only, on purpose | Interactive sessions, image viewing, PDF/Office editing |
+- コマンドは自前のプロセスグループ（`setsid`）で走る。タイムアウトしたらツリーごと kill する（`killpg` + `SIGKILL`）。
+- 標準出力と標準エラーは完全分離で取る。保持は各ストリーム 16MiB まで。それを超えた分は読み捨てて、結果に `truncated` を立てる（出力が多いからといってコマンドは殺さない）。
+- 結果はテキスト1枚。標準出力、標準エラー、終了コード（またはシグナル）、実行時間（ms）、`timed_out` / `truncated` フラグが入る。終了コードが非ゼロでも MCP のエラーにはしない。エラーになるのは起動自体に失敗したときだけ。
 
-## Run
+## なぜツール1個で、なぜ bash なのか
+
+- **モデルの学習分布をそのまま使える。** 独自仕様のツールを30個並べてスキーマを解釈させるより、モデルが事前学習・強化学習で嫌というほど叩き込まれている bash と既存 CLI（`rg`、`jq`、`tmux`、`systemd-run --user` など）に寄せたほうが、精度も速度も圧倒的に上。
+- **合成可能性が桁違い。** 専用ツール群だと「検索 → 読み込み → 加工 → 検証」で何往復もするところを、単一シェルならパイプとワンライナーで1ターンに圧縮できる。常駐プロセスも独自セッション管理を自前実装するより、systemd や tmux に委ねたほうが OS 側の運用と綺麗に噛み合う。
+- **ツール側が余計に賢く振る舞わない。** 3秒で勝手に打ち切ったり、出力を混ぜて終了コードを握りつぶしたりする厚い抽象化は、強いモデルほど足枷になる。16MiB 素通しで標準出力・標準エラー・終了コードをそのまま透過的に返す薄いプリミティブに徹しているからこそ、制御権が100%モデル側に残る。巨大出力を避けるのもツール側の仕事ではなく、呼ぶ側が `head` や `rg` で絞るという責務分離で筋が通っている。
+
+## Desktop Commander との実測比較
+
+同じマシン（`s0u7a-optiplex3060`）上で、環境確認・エラー出力＋終了コード検証（終了コード `42`）・4秒待機コマンドを両方同時に実行して比べた実測。
+
+| 比較項目 | shell-mcp | Desktop Commander |
+|----------|-----------|-------------------|
+| 出力の構造 | 標準出力・標準エラーを完全分離 | 標準出力と標準エラーが混在 |
+| 終了コード | 明示的に返る（`42` が正確に返却） | 返ってこない（成否判定が不確実） |
+| 3秒超えの処理 | `timeoutMs` を指定すれば1回で完結（4秒のコマンドも1往復） | 約3秒で打ち切り。再取得の往復が必要 |
+| 実行環境指定 | `cwd` と `env` を引数で直接指定できる | 指定不可（毎回 `cd` や変数定義が必要） |
+| 軽快さ・トークン効率 | 1回約1〜2ms。ツール定義が極小で迷わない | 1回約20ms。ツール数・説明文が膨大 |
+| 特殊機能 | シェル実行に特化（意図的に） | 対話セッション、画像閲覧、PDF/Office 編集 |
+
+## 起動
 
 ```sh
 cargo build --release
 SHELL_MCP_TOKEN=change-me ./target/release/shell-mcp
-# listening on http://127.0.0.1:3000/mcp, health check at /health
+# http://127.0.0.1:3000/mcp で待ち受け。ヘルスチェックは /health
 ```
 
-## Configuration
+## 設定
 
-| Environment variable          | Default     | Purpose                                                                 |
-|-------------------------------|-------------|-------------------------------------------------------------------------|
-| `HOST`                        | `127.0.0.1` | HTTP listen address.                                                    |
-| `PORT`                        | `3000`      | HTTP listen port.                                                       |
-| `SHELL_MCP_TOKEN`             | unset       | Static Bearer token accepted by `/mcp`. **CLI clients only** — the web (Gemini) route never depends on it. Also the fallback owner password. |
-| `SHELL_MCP_OWNER_PASSWORD`    | falls back to `SHELL_MCP_TOKEN` | Password asked on the OAuth authorize page. |
-| `SHELL_MCP_STATE_FILE`        | `~/.local/state/shell-mcp/state.json` | Where dynamically registered OAuth clients and refresh tokens are persisted (file mode `0600`). |
-| `SHELL_MCP_PUBLIC_URL`        | derived from `X-Forwarded-Proto`/`X-Forwarded-Host`/`Host` headers | Public base URL (issuer) used in OAuth metadata and redirects. Set this when behind a proxy/tunnel. |
-| `SHELL_MCP_DEFAULT_TIMEOUT_MS`| `120000`    | Default `timeoutMs` for `run_shell`.                                    |
+全部環境変数。
 
-## Auth
+| 環境変数 | 既定値 | 役割 |
+|----------|--------|------|
+| `HOST` | `127.0.0.1` | HTTP の待ち受けアドレス。 |
+| `PORT` | `3000` | HTTP の待ち受けポート。 |
+| `SHELL_MCP_TOKEN` | 未設定 | `/mcp` が受け付ける静的 Bearer トークン。**CLI クライアント専用**で、Web（Gemini）側の経路はこれに依存しない。オーナーパスワードのフォールバックにもなる。 |
+| `SHELL_MCP_OWNER_PASSWORD` | `SHELL_MCP_TOKEN` にフォールバック | OAuth の認可ページで聞かれるパスワード。 |
+| `SHELL_MCP_STATE_FILE` | `~/.local/state/shell-mcp/state.json` | 動的登録された OAuth クライアントと refresh token の保存先（ファイル権限 `0600`）。 |
+| `SHELL_MCP_PUBLIC_URL` | `X-Forwarded-Proto`／`X-Forwarded-Host`／`Host` ヘッダから導出 | OAuth のメタデータとリダイレクトに使う公開ベース URL（issuer）。プロキシ／トンネル越しなら設定しておく。 |
+| `SHELL_MCP_DEFAULT_TIMEOUT_MS` | `120000` | `run_shell` の `timeoutMs` の既定値。 |
 
-`POST /mcp` requires `Authorization: Bearer <token>`, where the token is
-either the static `SHELL_MCP_TOKEN` or an OAuth access token issued by the
-built-in authorization server:
+## 認証
 
-- `GET /.well-known/oauth-protected-resource` — protected resource metadata.
-- `GET /.well-known/oauth-authorization-server` — authorization server metadata.
-- `POST /register` — Dynamic Client Registration (RFC 7591).
-- `GET /authorize` — renders a form asking for the owner password;
-  `POST /authorize` verifies it and redirects back with an authorization code
-  (10 minutes, single use, PKCE-bound).
-- `POST /token` — `authorization_code` (with PKCE S256/plain) and
-  `refresh_token` (rotating) grants. Access tokens live 1 hour.
+`POST /mcp` には `Authorization: Bearer <token>` が要る。トークンは静的 `SHELL_MCP_TOKEN` か、内蔵の認可サーバが発行した OAuth アクセストークンのどっちか。
 
-There are **no fixed credentials on the web route**: no pre-provisioned
-`client_id` / `client_secret` exists or is needed. Web clients such as Gemini
-register themselves at runtime through Dynamic Client Registration, then use
-the `authorization_code` + PKCE flow, with rotating refresh tokens.
+- `GET /.well-known/oauth-protected-resource` — Protected Resource Metadata。
+- `GET /.well-known/oauth-authorization-server` — Authorization Server Metadata。
+- `POST /register` — 動的クライアント登録（DCR、RFC 7591）。
+- `GET /authorize` — オーナーパスワードを聞くフォームを表示。`POST /authorize` で検証して、認可コードつきでリダイレクトする（コードは10分・単回・PKCE 紐づけ）。
+- `POST /token` — `authorization_code`（PKCE S256／plain）と `refresh_token`（ローテーション）のグラント。アクセストークンの寿命は1時間。
 
-To keep those registrations alive across restarts, **dynamically registered
-clients and refresh tokens are persisted to disk** in the state file
-(`SHELL_MCP_STATE_FILE`, default `~/.local/state/shell-mcp/state.json`,
-written with mode `0600`). Restarting the server therefore does **not** break
-a web connector: the registration survives, and the client silently exchanges
-its refresh token for a new access token. Only authorization codes and
-access tokens are memory-only (codes live 10 minutes; access tokens 1 hour,
-after which the refresh-token path issues a new pair).
+Web 側の経路に**固定クレデンシャルは存在しない**。事前に用意した `client_id` / `client_secret` は無いし、要らない。Gemini みたいな Web クライアントは接続時に DCR で自分を動的登録して、認可コード＋PKCE フローで入り、refresh token はローテーションする。
 
-The static `SHELL_MCP_TOKEN` is an auxiliary shortcut for CLI clients only;
-nothing on the web route assumes it. Unauthenticated `/mcp` requests get a
-`401` with a `WWW-Authenticate: Bearer resource_metadata="…"` header, as MCP
-OAuth requires.
+登録が再起動で飛ばないように、**動的登録されたクライアントと refresh token は state ファイルに永続化**してある（`SHELL_MCP_STATE_FILE`、既定 `~/.local/state/shell-mcp/state.json`、権限 `0600` で書き込み）。だからサーバを再起動しても Web コネクタは切れない。登録は残るし、クライアントは refresh token で新しいアクセストークンを黙って取り直す。メモリだけに置くのは認可コードとアクセストークンだけ（コードは10分、アクセストークンは1時間で切れて、切れたら refresh 側で新しいペアが出る）。
 
-## systemd (user service)
+静的 `SHELL_MCP_TOKEN` は CLI クライアント専用の補助。Web 側はこれを前提にしていない。未認証の `/mcp` は、MCP の OAuth 仕様どおり `401` + `WWW-Authenticate: Bearer resource_metadata="…"` ヘッダで返す。
+
+## systemd（ユーザーサービス）
 
 ```ini
 # ~/.config/systemd/user/shell-mcp.service
@@ -155,26 +120,20 @@ systemctl --user daemon-reload
 systemctl --user enable --now shell-mcp
 ```
 
-Expose `http://127.0.0.1:3000` through your tunnel/reverse proxy at
-`SHELL_MCP_PUBLIC_URL` so Gemini on the web can reach it over HTTPS.
+`http://127.0.0.1:3000` を、トンネル／リバースプロキシ越しに `SHELL_MCP_PUBLIC_URL` で公開すれば、Web 版 Gemini から HTTPS で届くようになる。
 
-## Gemini (web) custom connector setup
+## Web 版 Gemini のカスタムコネクタ登録
 
-1. Start shell-mcp and make it reachable over HTTPS (see above).
-2. Open <https://gemini.google.com/customize/connectors> → **+ Custom**.
-3. Set the MCP server URL to `https://your-tunnel-host.example/mcp`.
-4. Leave **Client ID** and **Client Secret** empty. A fixed Client ID/Secret
-   **cannot be used** with this server — there is nothing to fill in. Gemini
-   registers itself dynamically (Dynamic Client Registration) on first
-   connect, and that registration plus its refresh token are persisted in
-   the state file, so the connector keeps working across server restarts.
-5. On the authorize page that opens, paste the **owner password**
-   (`SHELL_MCP_OWNER_PASSWORD`, or `SHELL_MCP_TOKEN` if the former is unset).
-6. After it connects, ordinary chats and Gemini Tasks can call `run_shell`.
+1. shell-mcp を起動して、HTTPS で届くところに置く（上の systemd + トンネル）。
+2. <https://gemini.google.com/customize/connectors> を開いて **+ Custom**。
+3. MCP サーバの URL に `https://your-tunnel-host.example/mcp` を入れる。
+4. **Client ID と Client Secret は空のまま。** このサーバでは固定の Client ID／Secret は**使えない**し、入れるもの自体がない。Gemini は初回接続時に DCR で自分を動的登録する。その登録と refresh token は state ファイルに永続化されるから、サーバを再起動してもコネクタは動き続ける。
+5. 開いた認可ページで、**オーナーパスワード**（`SHELL_MCP_OWNER_PASSWORD`。未設定なら `SHELL_MCP_TOKEN`）を貼る。
+6. 繋がったら、通常のチャットと Gemini Tasks から `run_shell` が呼べる。
 
-## Gemini CLI / Antigravity (agy) setup
+## Gemini CLI / Antigravity（agy）の設定
 
-Add to `~/.gemini/settings.json` (user scope):
+`~/.gemini/settings.json`（user スコープ）に足す。
 
 ```json
 {
@@ -190,7 +149,7 @@ Add to `~/.gemini/settings.json` (user scope):
 }
 ```
 
-## Smoke test with curl
+## curl でスモークテスト
 
 ```sh
 export TOKEN=change-me
@@ -204,6 +163,6 @@ curl -s -X POST http://127.0.0.1:3000/mcp \
   -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"run_shell","arguments":{"command":"echo hello"}}}'
 ```
 
-## License
+## ライセンス
 
-MIT. See [LICENSE](LICENSE).
+MIT。[LICENSE](LICENSE) を参照。
