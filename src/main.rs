@@ -25,6 +25,8 @@ use std::{
 use tokio::io::AsyncReadExt as _;
 
 const SUPPORTED_PROTOCOLS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
+const ICON_SVG: &str = include_str!("../assets/logo.svg");
+const ICON_PNG_512: &[u8] = include_bytes!("../assets/icon-512.png");
 const MAX_OUTPUT_PER_STREAM: usize = 16 * 1024 * 1024; // 16 MiB retained per stream
 const CODE_TTL_SECS: u64 = 600; // 10 minutes
 const ACCESS_TTL_SECS: u64 = 3600; // 1 hour
@@ -329,6 +331,18 @@ async fn main() {
 
     let app = Router::new()
         .route("/health", get(|| async { "ok" }))
+        .route(
+            "/icon.svg",
+            get(|| async { ([(header::CONTENT_TYPE, "image/svg+xml")], ICON_SVG) }),
+        )
+        .route(
+            "/icon-512.png",
+            get(|| async { ([(header::CONTENT_TYPE, "image/png")], ICON_PNG_512) }),
+        )
+        .route(
+            "/favicon.ico",
+            get(|| async { ([(header::CONTENT_TYPE, "image/png")], ICON_PNG_512) }),
+        )
         .route("/mcp", mcp_methods)
         .route(
             "/.well-known/oauth-protected-resource",
@@ -818,12 +832,20 @@ async fn mcp_post(State(st): State<AppState>, headers: HeaderMap, body: Bytes) -
             } else {
                 SUPPORTED_PROTOCOLS[0]
             };
+            let base = base_url(&st.cfg, &headers);
             rpc_result(
                 id,
                 json!({
                     "protocolVersion": negotiated,
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "shell-mcp", "version": env!("CARGO_PKG_VERSION")},
+                    "serverInfo": {
+                        "name": "shell-mcp",
+                        "version": env!("CARGO_PKG_VERSION"),
+                        "icons": [
+                            {"src": format!("{base}/icon.svg"), "mimeType": "image/svg+xml"},
+                            {"src": format!("{base}/icon-512.png"), "mimeType": "image/png", "sizes": ["512x512"]},
+                        ],
+                    },
                 }),
             )
         }
