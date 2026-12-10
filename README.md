@@ -26,6 +26,7 @@
 - **プライバシーは自前で完結。** 完全セルフホスト。どこかのリレーサーバを経由しないから、打ったコマンドとその結果が他人のサーバに流れることがない。テレメトリもなし。
 - **中身が全部読める。** 単一ツール・単一バイナリ・依存最小。ソースは約1,000行。信用する前に全部読めるサイズにしてある。
 - **完全無料。** MIT ライセンス、使用料なし。今使ってる Gemini や Claude の契約の中で、そのまま使える。
+- **どこでも一発で起動。** Linux / Windows / macOS 対応。`npx shell-mcp-rust` でそのまま立ち上がる（プリビルドバイナリ同梱）。Windows の既定シェルは `cmd.exe`、PowerShell がよければ `shell: "pwsh"` と指定するだけ。
 
 守りについては変なことは言わない。中身は最初からフル権限で、守備は入口に寄せてある。OAuth 2.1 + PKCE、Bearer トークン、公開はトンネル越し。それがこのツールの「安全」の中身の全部。
 
@@ -65,24 +66,47 @@
 | 引数 | 必須 | 説明 |
 |------|------|------|
 | `command` | yes | 実行するコマンド文字列。 |
-| `shell` | no | シェルの実行ファイル／パス。既定は `$SHELL` か `/bin/bash`。POSIX シェルは `<shell> -c <command>` で実行、`pwsh`／`powershell` は `-Command`、`cmd.exe` は `/C`。 |
+| `shell` | no | シェルの実行ファイル／パス。既定は Unix なら `$SHELL` か `/bin/bash`、Windows なら `cmd.exe`。POSIX シェルは `<shell> -c <command>` で実行、`pwsh`／`powershell` は `-Command`、`cmd.exe` は `/C`。 |
 | `cwd` | no | 作業ディレクトリ。既定はサーバプロセスの作業ディレクトリ。 |
 | `env` | no | 環境変数のオブジェクト（文字列→文字列）。継承した環境の上にマージされる。 |
 | `timeoutMs` | no | タイムアウト（ミリ秒）。既定は `SHELL_MCP_DEFAULT_TIMEOUT_MS` か 120000。`0` は無制限。上限はない。 |
 
 挙動はこう。
 
-- コマンドは自前のプロセスグループ（`setsid`）で走る。タイムアウトしたらツリーごと kill する（`killpg` + `SIGKILL`）。
+- コマンドは自前のプロセスグループ（`setsid`）で走る。タイムアウトしたらツリーごと kill する（Unix は `killpg` + `SIGKILL`、Windows は `taskkill /T /F`）。
 - 標準出力と標準エラーは完全分離で取る。保持は各ストリーム 16MiB まで。それを超えた分は読み捨てて、結果に `truncated` を立てる（出力が多いからといってコマンドは殺さない）。
 - 結果はテキスト1枚。標準出力、標準エラー、終了コード（またはシグナル）、実行時間（ms）、`timed_out` / `truncated` フラグが入る。終了コードが非ゼロでも MCP のエラーにはしない。エラーになるのは起動自体に失敗したときだけ。
 
 ## 起動
 
+一番速いのは npx。Linux / Windows / macOS のプリビルドバイナリが同梱されてる。
+
+```sh
+SHELL_MCP_TOKEN=change-me npx shell-mcp-rust
+# http://127.0.0.1:3000/mcp で待ち受け。ヘルスチェックは /health
+```
+
+ソースからビルドするならこう。
+
 ```sh
 cargo build --release
 SHELL_MCP_TOKEN=change-me ./target/release/shell-mcp
-# http://127.0.0.1:3000/mcp で待ち受け。ヘルスチェックは /health
 ```
+
+### トンネルも一緒に張る（opt-in）
+
+公開用のトンネルは、環境変数を1個立てるだけでサーバが自分で張る。どちらもベンダの CLI を叩くだけで、CLI が無い／未ログインなら警告を出してローカル提供のまま続行する（起動は失敗しない）。取得できた公開 URL は、`SHELL_MCP_PUBLIC_URL` 未設定なら OAuth の issuer として自動採用される。
+
+```sh
+# Tailscale Funnel: 安定した *.ts.net の URL で公開する（要 tailscale ログイン済み）
+SHELL_MCP_TOKEN=change-me SHELL_MCP_TAILSCALE_FUNNEL=1 npx shell-mcp-rust
+
+# Cloudflare quick tunnel: アカウント不要（要 cloudflared）
+SHELL_MCP_TOKEN=change-me SHELL_MCP_CLOUDFLARE_TUNNEL=1 npx shell-mcp-rust
+```
+
+- Tailscale Funnel は `tailscale funnel --bg <port>` を実行し、`tailscale status --json` から自分の `*.ts.net` 名を拾う。URL が再起動しても変わらないから、Web コネクタは登録しっぱなしでいい。止めるときは `tailscale funnel --https=443 off`。
+- Cloudflare quick tunnel は `cloudflared tunnel --url http://127.0.0.1:<port>` を子プロセスで起動し、出力から `*.trycloudflare.com` の URL を拾う。**ただし quick tunnel は起動ごとに URL が変わる。** OAuth の issuer も一緒に変わるから、再起動のたびに Web コネクタの再登録が要る。試すだけならこれで十分、常用するなら Tailscale Funnel か named tunnel（アカウント連携、範囲外）を別途張ること。
 
 transport は Streamable HTTP で stateless。アイコンは `/icon.svg` と `/icon-512.png` で配信していて、MCP の initialize 応答の `serverInfo.icons` にも入れてある（コネクタ一覧でロゴが出る）。
 
@@ -96,7 +120,9 @@ transport は Streamable HTTP で stateless。アイコンは `/icon.svg` と `/
 | `PORT` | `3000` | HTTP の待ち受けポート。 |
 | `SHELL_MCP_TOKEN` | 未設定 | `/mcp` が受け付ける静的 Bearer トークン。**CLI クライアント専用**で、Web（Gemini）側の経路はこれに依存しない。オーナーパスワードのフォールバックにもなる。 |
 | `SHELL_MCP_OWNER_PASSWORD` | `SHELL_MCP_TOKEN` にフォールバック | OAuth の認可ページで聞かれるパスワード。 |
-| `SHELL_MCP_STATE_FILE` | `~/.local/state/shell-mcp/state.json` | 動的登録された OAuth クライアントと refresh token と access token の保存先（ファイル権限 `0600`）。 |
+| `SHELL_MCP_STATE_FILE` | `~/.local/state/shell-mcp/state.json`（Windows は `%LOCALAPPDATA%\shell-mcp\state.json`） | 動的登録された OAuth クライアントと refresh token と access token の保存先（Unix ではファイル権限 `0600`）。 |
+| `SHELL_MCP_TAILSCALE_FUNNEL` | 未設定 | `1` で起動時に `tailscale funnel --bg <port>` を実行し、`*.ts.net` の公開 URL を自動採用する。 |
+| `SHELL_MCP_CLOUDFLARE_TUNNEL` | 未設定 | `1` で起動時に Cloudflare quick tunnel（`cloudflared`）を子プロセスで起動し、`*.trycloudflare.com` の URL を自動採用する。URL は起動ごとに変わる。 |
 | `SHELL_MCP_ACCESS_TOKEN_TTL_SECS` | `2592000` | アクセストークンの寿命（秒）。既定は30日。 |
 | `SHELL_MCP_PUBLIC_URL` | `X-Forwarded-Proto`／`X-Forwarded-Host`／`Host` ヘッダから導出 | OAuth のメタデータとリダイレクトに使う公開ベース URL（issuer）。プロキシ／トンネル越しなら設定しておく。 |
 | `SHELL_MCP_DEFAULT_TIMEOUT_MS` | `120000` | `run_shell` の `timeoutMs` の既定値。 |

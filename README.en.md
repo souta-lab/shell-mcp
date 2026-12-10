@@ -7,6 +7,8 @@ It exposes **exactly one tool**, `run_shell`, over Streamable HTTP, and it is
 usable both from the **web version of Gemini** (gemini.google.com custom
 connectors, via OAuth 2.1 + Dynamic Client Registration) and from CLI clients
 such as Gemini CLI, Antigravity (`agy`) and Claude (via a static Bearer token).
+Runs on Linux, Windows and macOS; `npx shell-mcp-rust` starts it with no
+build step.
 
 ## ⚠️ Maximum permissions, by design
 
@@ -26,7 +28,7 @@ endpoint as equivalent to shell access to the host:
 | Input       | Required | Description                                                                 |
 |-------------|----------|-----------------------------------------------------------------------------|
 | `command`   | yes      | Command string to execute.                                                  |
-| `shell`     | no       | Shell executable/path. Defaults to `$SHELL` or `/bin/bash`. POSIX shells run as `<shell> -c <command>`; `pwsh`/`powershell` use `-Command`; `cmd.exe` uses `/C`. |
+| `shell`     | no       | Shell executable/path. Defaults to `$SHELL` or `/bin/bash` on Unix, `cmd.exe` on Windows. POSIX shells run as `<shell> -c <command>`; `pwsh`/`powershell` use `-Command`; `cmd.exe` uses `/C`. |
 | `cwd`       | no       | Working directory. Defaults to the server process working directory.        |
 | `env`       | no       | Object of string environment variables, merged over the inherited environment. |
 | `timeoutMs` | no       | Timeout in milliseconds (default: `SHELL_MCP_DEFAULT_TIMEOUT_MS` or 120000). `0` means no timeout. There is no hard maximum. |
@@ -34,7 +36,8 @@ endpoint as equivalent to shell access to the host:
 Behavior:
 
 - The command runs in its own process group (`setsid`); on timeout the whole
-  process tree is killed (`killpg` + `SIGKILL`).
+  process tree is killed (`killpg` + `SIGKILL` on Unix, `taskkill /T /F` on
+  Windows).
 - stdout and stderr are captured separately. Up to 16 MiB per stream is
   retained; beyond that output is drained and discarded and the result is
   marked `truncated` (the command is *not* killed for producing output).
@@ -79,11 +82,48 @@ environment check, an error-output + exit-code check (exit code `42`), and a
 
 ## Run
 
+The fastest way is npx — prebuilt binaries for Linux / Windows / macOS are
+bundled in the package:
+
+```sh
+SHELL_MCP_TOKEN=change-me npx shell-mcp-rust
+# listening on http://127.0.0.1:3000/mcp, health check at /health
+```
+
+Or build from source:
+
 ```sh
 cargo build --release
 SHELL_MCP_TOKEN=change-me ./target/release/shell-mcp
-# listening on http://127.0.0.1:3000/mcp, health check at /health
 ```
+
+### Built-in tunnel helpers (opt-in)
+
+One environment flag makes the server bring up its own public tunnel by
+shelling out to the vendor CLI. If the CLI is missing or not logged in, the
+server logs a warning and keeps serving locally — startup never fails. The
+tunnel URL is adopted as the public base URL (OAuth issuer) unless
+`SHELL_MCP_PUBLIC_URL` is set.
+
+```sh
+# Tailscale Funnel: stable *.ts.net URL (requires tailscale, logged in)
+SHELL_MCP_TOKEN=change-me SHELL_MCP_TAILSCALE_FUNNEL=1 npx shell-mcp-rust
+
+# Cloudflare quick tunnel: no account needed (requires cloudflared)
+SHELL_MCP_TOKEN=change-me SHELL_MCP_CLOUDFLARE_TUNNEL=1 npx shell-mcp-rust
+```
+
+- Tailscale Funnel runs `tailscale funnel --bg <port>` and reads your own
+  `*.ts.net` name from `tailscale status --json`. The URL survives restarts,
+  so web connectors stay registered. Turn it off with
+  `tailscale funnel --https=443 off`.
+- The Cloudflare quick tunnel spawns `cloudflared tunnel --url
+  http://127.0.0.1:<port>` as a child process and picks the
+  `*.trycloudflare.com` URL out of its output. **The quick-tunnel URL changes
+  on every restart**, and the OAuth issuer changes with it, so web connectors
+  must be re-registered each time. Fine for trying it out; for daily use,
+  prefer Tailscale Funnel or a named tunnel (account-linked, out of scope
+  here).
 
 ## Configuration
 
@@ -93,7 +133,9 @@ SHELL_MCP_TOKEN=change-me ./target/release/shell-mcp
 | `PORT`                        | `3000`      | HTTP listen port.                                                       |
 | `SHELL_MCP_TOKEN`             | unset       | Static Bearer token accepted by `/mcp`. **CLI clients only** — the web (Gemini) route never depends on it. Also the fallback owner password. |
 | `SHELL_MCP_OWNER_PASSWORD`    | falls back to `SHELL_MCP_TOKEN` | Password asked on the OAuth authorize page. |
-| `SHELL_MCP_STATE_FILE`        | `~/.local/state/shell-mcp/state.json` | Where dynamically registered OAuth clients, refresh tokens and access tokens are persisted (file mode `0600`). |
+| `SHELL_MCP_STATE_FILE`        | `~/.local/state/shell-mcp/state.json` (`%LOCALAPPDATA%\shell-mcp\state.json` on Windows) | Where dynamically registered OAuth clients, refresh tokens and access tokens are persisted (file mode `0600` on Unix). |
+| `SHELL_MCP_TAILSCALE_FUNNEL`  | unset       | `1` runs `tailscale funnel --bg <port>` at startup and adopts the `*.ts.net` public URL. |
+| `SHELL_MCP_CLOUDFLARE_TUNNEL` | unset       | `1` spawns a Cloudflare quick tunnel (`cloudflared`) at startup and adopts the `*.trycloudflare.com` URL. The URL changes every restart. |
 | `SHELL_MCP_ACCESS_TOKEN_TTL_SECS` | `2592000` | Access token lifetime in seconds (default: 30 days). |
 | `SHELL_MCP_PUBLIC_URL`        | derived from `X-Forwarded-Proto`/`X-Forwarded-Host`/`Host` headers | Public base URL (issuer) used in OAuth metadata and redirects. Set this when behind a proxy/tunnel. |
 | `SHELL_MCP_DEFAULT_TIMEOUT_MS`| `120000`    | Default `timeoutMs` for `run_shell`.                                    |

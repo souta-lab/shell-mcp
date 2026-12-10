@@ -17,11 +17,12 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
-    io::Read as _,
     path::PathBuf,
     sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+#[cfg(unix)]
+use std::io::Read as _;
 use tokio::io::AsyncReadExt as _;
 
 const SUPPORTED_PROTOCOLS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
@@ -41,13 +42,38 @@ struct Config {
     default_timeout_ms: u64,
     access_token_ttl_secs: u64,
     state_file: PathBuf,
+    tailscale_funnel: bool,
+    cloudflare_tunnel: bool,
+}
+
+fn env_flag(name: &str) -> bool {
+    matches!(
+        std::env::var(name).ok().as_deref(),
+        Some("1") | Some("true") | Some("yes")
+    )
+}
+
+fn home_dir() -> Option<PathBuf> {
+    // HOME on Unix; USERPROFILE on Windows (HOME is normally unset there).
+    for var in ["HOME", "USERPROFILE"] {
+        if let Ok(v) = std::env::var(var) {
+            if !v.is_empty() {
+                return Some(PathBuf::from(v));
+            }
+        }
+    }
+    None
 }
 
 fn default_state_file() -> PathBuf {
-    if let Ok(home) = std::env::var("HOME") {
-        if !home.is_empty() {
-            return PathBuf::from(home).join(".local/state/shell-mcp/state.json");
+    #[cfg(windows)]
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        if !local.is_empty() {
+            return PathBuf::from(local).join("shell-mcp/state.json");
         }
+    }
+    if let Some(home) = home_dir() {
+        return home.join(".local/state/shell-mcp/state.json");
     }
     PathBuf::from("shell-mcp-state.json")
 }
@@ -55,9 +81,10 @@ fn default_state_file() -> PathBuf {
 fn state_file_from_env() -> PathBuf {
     match std::env::var("SHELL_MCP_STATE_FILE") {
         Ok(s) if !s.is_empty() => {
-            if let Some(rest) = s.strip_prefix("~/") {
-                if let Ok(home) = std::env::var("HOME") {
-                    return PathBuf::from(home).join(rest);
+            let rest = s.strip_prefix("~/").or_else(|| s.strip_prefix("~\\"));
+            if let Some(rest) = rest {
+                if let Some(home) = home_dir() {
+                    return home.join(rest);
                 }
             }
             PathBuf::from(s)
@@ -89,6 +116,8 @@ impl Config {
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(DEFAULT_ACCESS_TTL_SECS),
             state_file: state_file_from_env(),
+            tailscale_funnel: env_flag("SHELL_MCP_TAILSCALE_FUNNEL"),
+            cloudflare_tunnel: env_flag("SHELL_MCP_CLOUDFLARE_TUNNEL"),
         }
     }
 }
@@ -251,10 +280,38 @@ fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
+#[cfg(unix)]
 fn random_bytes(n: usize) -> Vec<u8> {
     let mut buf = vec![0u8; n];
     let mut f = std::fs::File::open("/dev/urandom").expect("/dev/urandom must be readable");
     f.read_exact(&mut buf).expect("/dev/urandom read failed");
+    buf
+}
+
+#[cfg(windows)]
+fn random_bytes(n: usize) -> Vec<u8> {
+    // BCryptGenRandom with the system-preferred RNG, called directly via
+    // FFI so Windows support needs no extra crate.
+    #[link(name = "bcrypt")]
+    extern "system" {
+        fn BCryptGenRandom(
+            algorithm: *mut std::ffi::c_void,
+            buffer: *mut u8,
+            len: u32,
+            flags: u32,
+        ) -> i32;
+    }
+    const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+    let mut buf = vec![0u8; n];
+    let status = unsafe {
+        BCryptGenRandom(
+            std::ptr::null_mut(),
+            buf.as_mut_ptr(),
+            buf.len() as u32,
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        )
+    };
+    assert_eq!(status, 0, "BCryptGenRandom failed: {status:#x}");
     buf
 }
 
@@ -332,17 +389,174 @@ fn is_authorized(state: &AppState, headers: &HeaderMap) -> bool {
     }
 }
 
+// ---------------------------------------------------------------- tunnels
+//
+// Optional exposure helpers, both opt-in and both shelling out to the
+// vendor CLI (no extra dependencies). Failure is never fatal: log a
+// warning and keep serving locally.
+
+/// `tailscale funnel --bg <port>`, then read our own DNSName from
+/// `tailscale status --json`. Returns the public base URL on success.
+async fn start_tailscale_funnel(port: u16) -> Option<String> {
+    let run = |args: Vec<String>| async move {
+        let fut = tokio::process::Command::new("tailscale")
+            .args(&args)
+            .output();
+        match tokio::time::timeout(Duration::from_secs(20), fut).await {
+            Ok(Ok(out)) => Some(out),
+            Ok(Err(e)) => {
+                eprintln!("shell-mcp: warning: failed to run `tailscale {}`: {e}", args.join(" "));
+                None
+            }
+            Err(_) => {
+                eprintln!("shell-mcp: warning: `tailscale {}` timed out", args.join(" "));
+                None
+            }
+        }
+    };
+    let out = run(vec!["funnel".into(), "--bg".into(), port.to_string()]).await?;
+    if !out.status.success() {
+        eprintln!(
+            "shell-mcp: warning: `tailscale funnel --bg {port}` failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+        return None;
+    }
+    let out = run(vec!["status".into(), "--json".into()]).await?;
+    let v: Value = serde_json::from_slice(&out.stdout).ok()?;
+    let dns = v.get("Self")?.get("DNSName")?.as_str()?.trim_end_matches('.');
+    if dns.is_empty() {
+        return None;
+    }
+    Some(format!("https://{dns}"))
+}
+
+fn find_trycloudflare_url(line: &str) -> Option<String> {
+    let start = line.find("https://")?;
+    let rest = &line[start..];
+    let end = rest
+        .find(|c: char| c.is_whitespace() || c == '|' || c == '"' || c == '\'')
+        .unwrap_or(rest.len());
+    let url = rest[..end].trim_end_matches('/');
+    if url.contains(".trycloudflare.com") {
+        Some(url.to_string())
+    } else {
+        None
+    }
+}
+
+/// `cloudflared tunnel --url http://127.0.0.1:<port>` (quick tunnel, no
+/// account). The child is kept alive by a supervisor task for the life of
+/// the server; its output is drained so it never blocks on a full pipe.
+async fn start_cloudflare_tunnel(port: u16) -> Option<String> {
+    use tokio::io::{AsyncBufReadExt as _, BufReader};
+    let mut child = match tokio::process::Command::new("cloudflared")
+        .args([
+            "tunnel",
+            "--url",
+            &format!("http://127.0.0.1:{port}"),
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("shell-mcp: warning: failed to run `cloudflared`: {e}");
+            return None;
+        }
+    };
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(64);
+    if let Some(out) = child.stdout.take() {
+        let tx = tx.clone();
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(out).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if tx.send(line).await.is_err() {
+                    break;
+                }
+            }
+        });
+    }
+    if let Some(err) = child.stderr.take() {
+        let tx = tx.clone();
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(err).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if tx.send(line).await.is_err() {
+                    break;
+                }
+            }
+        });
+    }
+    drop(tx);
+    // Supervisor: owns the child (kill_on_drop) and drains its output.
+    let (url_tx, url_rx) = tokio::sync::oneshot::channel::<Option<String>>();
+    tokio::spawn(async move {
+        let _child = child;
+        let mut url_tx = Some(url_tx);
+        while let Some(line) = rx.recv().await {
+            if url_tx.is_some() {
+                if let Some(url) = find_trycloudflare_url(&line) {
+                    if let Some(tx) = url_tx.take() {
+                        let _ = tx.send(Some(url));
+                    }
+                }
+            }
+        }
+        if let Some(tx) = url_tx.take() {
+            let _ = tx.send(None);
+        }
+        // cloudflared exited; nothing else to do.
+        eprintln!("shell-mcp: warning: cloudflared exited");
+    });
+    match tokio::time::timeout(Duration::from_secs(30), url_rx).await {
+        Ok(Ok(url)) => url,
+        _ => {
+            eprintln!("shell-mcp: warning: cloudflared did not report a tunnel URL within 30s");
+            None
+        }
+    }
+}
+
 // ---------------------------------------------------------------- main
 
 #[tokio::main]
 async fn main() {
-    let cfg = Config::from_env();
+    let mut cfg = Config::from_env();
     let host = std::env::var("HOST").unwrap_or_else(|_| "127.0.0.1".to_string());
     let port: u16 = std::env::var("PORT")
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(3000);
     let store = OAuthStore::load(&cfg.state_file);
+    // Opt-in tunnel exposure. A tunnel's URL becomes the public base URL
+    // (OAuth issuer) only when SHELL_MCP_PUBLIC_URL is not set; an
+    // explicitly configured URL always wins. Tailscale first: its URL is
+    // stable across restarts, a quick tunnel's is not.
+    if cfg.tailscale_funnel {
+        match start_tailscale_funnel(port).await {
+            Some(url) => {
+                eprintln!("shell-mcp: tailscale funnel serving port {port} at {url}");
+                if cfg.public_url.is_none() {
+                    cfg.public_url = Some(url);
+                }
+            }
+            None => eprintln!("shell-mcp: warning: tailscale funnel unavailable; serving locally only"),
+        }
+    }
+    if cfg.cloudflare_tunnel {
+        match start_cloudflare_tunnel(port).await {
+            Some(url) => {
+                eprintln!("shell-mcp: cloudflare quick tunnel at {url} (URL changes every restart; web connectors must be re-registered)");
+                if cfg.public_url.is_none() {
+                    cfg.public_url = Some(url);
+                }
+            }
+            None => eprintln!("shell-mcp: warning: cloudflare tunnel unavailable; serving locally only"),
+        }
+    }
     let state = AppState {
         cfg: Arc::new(cfg),
         oauth: Arc::new(Mutex::new(store)),
@@ -791,7 +1005,7 @@ fn tool_definition() -> Value {
             "type": "object",
             "properties": {
                 "command": {"type": "string", "description": "Command string to execute."},
-                "shell": {"type": "string", "description": "Shell executable/path (e.g. bash, zsh, pwsh, cmd.exe). Defaults to $SHELL or /bin/bash. POSIX shells are invoked as `<shell> -c <command>`, pwsh/powershell with `-Command`, cmd.exe with `/C`."},
+                "shell": {"type": "string", "description": "Shell executable/path (e.g. bash, zsh, pwsh, cmd.exe). Defaults to $SHELL or /bin/bash on Unix, cmd.exe on Windows. POSIX shells are invoked as `<shell> -c <command>`, pwsh/powershell with `-Command`, cmd.exe with `/C`."},
                 "cwd": {"type": "string", "description": "Working directory. Defaults to the server process working directory."},
                 "env": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Environment variables merged over the inherited environment."},
                 "timeoutMs": {"type": "integer", "description": "Timeout in milliseconds. 0 means no timeout. There is no hard maximum."}
@@ -931,6 +1145,22 @@ async fn read_capped<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
     (kept, truncated)
 }
 
+/// Default shell when `shell` is not given: `$SHELL` or `/bin/bash` on
+/// Unix, `cmd.exe` on Windows (always present; pass `shell: "pwsh"` for
+/// PowerShell).
+#[cfg(unix)]
+fn default_shell() -> String {
+    std::env::var("SHELL")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "/bin/bash".to_string())
+}
+
+#[cfg(windows)]
+fn default_shell() -> String {
+    "cmd.exe".to_string()
+}
+
 async fn run_shell(args: &Value, default_timeout_ms: u64) -> (String, bool) {
     let Some(command) = args.get("command").and_then(|c| c.as_str()) else {
         return ("missing required argument: command".to_string(), true);
@@ -939,8 +1169,7 @@ async fn run_shell(args: &Value, default_timeout_ms: u64) -> (String, bool) {
         .get("shell")
         .and_then(|s| s.as_str())
         .map(|s| s.to_string())
-        .or_else(|| std::env::var("SHELL").ok().filter(|s| !s.is_empty()))
-        .unwrap_or_else(|| "/bin/bash".to_string());
+        .unwrap_or_else(default_shell);
     let flag = {
         let file_name = shell.rsplit(['/', '\\']).next().unwrap_or(&shell);
         let lower = file_name.to_ascii_lowercase();
@@ -1003,15 +1232,30 @@ async fn run_shell(args: &Value, default_timeout_ms: u64) -> (String, bool) {
             Ok(r) => r,
             Err(_) => {
                 timed_out = true;
+                // Kill the whole tree, not just the shell: Unix via the
+                // process group, Windows via `taskkill /T` (no job-object
+                // crate needed). Fall back to killing the direct child if
+                // taskkill is unavailable or fails.
                 #[cfg(unix)]
                 if pid > 0 {
                     unsafe {
                         libc::killpg(pid as libc::pid_t, libc::SIGKILL);
                     }
                 }
-                #[cfg(not(unix))]
+                #[cfg(windows)]
                 {
-                    let _ = child.kill().await;
+                    let killed_tree = pid > 0
+                        && tokio::process::Command::new("taskkill")
+                            .args(["/PID", &pid.to_string(), "/T", "/F"])
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null())
+                            .status()
+                            .await
+                            .map(|s| s.success())
+                            .unwrap_or(false);
+                    if !killed_tree {
+                        let _ = child.kill().await;
+                    }
                 }
                 child.wait().await
             }
@@ -1154,6 +1398,20 @@ mod tests {
         let back: PersistedState = serde_json::from_str(text).unwrap();
         assert!(back.access_tokens.is_empty());
         assert_eq!(back.refresh_tokens.get("rtok").map(|s| s.as_str()), Some("cid"));
+    }
+
+    #[test]
+    fn trycloudflare_url_is_extracted_from_cloudflared_output() {
+        let line = "2026-12-10T00:00:00Z INF |  https://brave-otter-1234.trycloudflare.com  |";
+        assert_eq!(
+            find_trycloudflare_url(line).as_deref(),
+            Some("https://brave-otter-1234.trycloudflare.com")
+        );
+        assert_eq!(find_trycloudflare_url("INF Starting tunnel"), None);
+        assert_eq!(
+            find_trycloudflare_url("see https://developers.cloudflare.com for docs"),
+            None
+        );
     }
 
     #[test]

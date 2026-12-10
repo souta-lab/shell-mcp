@@ -1,1 +1,3 @@
 /target
+npm/binaries/
+npm/*.tgz
