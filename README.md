@@ -40,6 +40,21 @@ Behavior:
   signal), duration in ms, and the `timed_out` / `truncated` flags. A non-zero
   exit code is **not** an MCP error; a spawn failure is.
 
+## Measured comparison with Desktop Commander
+
+Tested side by side on the same machine (`s0u7a-optiplex3060`), running an
+environment check, an error-output + exit-code check (exit code `42`), and a
+4-second wait command against both servers at the same time:
+
+| Aspect | shell-mcp | Desktop Commander |
+|--------|-----------|-------------------|
+| Output structure | stdout and stderr fully separated | stdout and stderr mixed together |
+| Exit code | Returned explicitly (`42` came back exactly) | Not returned (success/failure is ambiguous) |
+| Commands over ~3s | Completes in one call when `timeoutMs` is set (the 4s command took a single round trip) | Cut off at ~3s; the result has to be fetched again in extra round trips |
+| Execution environment | `cwd` and `env` are direct parameters | Not specifiable (needs `cd` / variable definitions in every command) |
+| Overhead / token cost | ~1–2 ms per call; one tiny tool definition, nothing to deliberate over | ~20 ms per call; many tools with long descriptions |
+| Extras | Shell execution only, on purpose | Interactive sessions, image viewing, PDF/Office editing |
+
 ## Run
 
 ```sh
