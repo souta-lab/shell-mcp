@@ -46,7 +46,16 @@ function download(url, dest, redirects = 0) {
     const url = `https://github.com/souta-lab/shell-mcp/releases/download/v${version}/${asset}`;
     const dest = path.join(outDir, asset);
     console.log(`fetching ${url}`);
-    await download(url, dest);
+    for (let attempt = 1; ; attempt++) {
+      try {
+        await download(url, dest);
+        break;
+      } catch (err) {
+        if (attempt >= 3) throw err;
+        console.log(`  retry ${attempt}: ${err.message}`);
+        await new Promise((r) => setTimeout(r, 2000 * attempt));
+      }
+    }
     if (!asset.endsWith(".exe")) fs.chmodSync(dest, 0o755);
     const size = fs.statSync(dest).size;
     if (size < 100_000) throw new Error(`${asset} looks too small (${size} bytes)`);
