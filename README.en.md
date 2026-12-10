@@ -1,14 +1,88 @@
-# shell-mcp
+<p align="center">
+  <img src="assets/logo.svg" width="120" alt="shell-mcp">
+</p>
 
-[日本語版 README はこちら](README.md)
+<h1 align="center">shell-mcp</h1>
 
-A deliberately minimal MCP (Model Context Protocol) server written in Rust.
-It exposes **exactly one tool**, `run_shell`, over Streamable HTTP, and it is
-usable both from the **web version of Gemini** (gemini.google.com custom
-connectors, via OAuth 2.1 + Dynamic Client Registration) and from CLI clients
-such as Gemini CLI, Antigravity (`agy`) and Claude (via a static Bearer token).
-Runs on Linux, Windows and macOS; `npx shell-mcp-rust` starts it with no
-build step.
+<p align="center"><strong>One tool. Maximum permissions.</strong></p>
+
+<p align="center">
+  Just a shell wearing an MCP server's clothes.<br>
+  The only tool is <code>run_shell</code>. Everything else is bash's job.
+</p>
+
+<p align="center">
+  <a href="https://github.com/souta-lab/shell-mcp/blob/main/LICENSE"><img src="https://img.shields.io/github/license/souta-lab/shell-mcp" alt="License: MIT"></a>
+  <a href="https://github.com/souta-lab/shell-mcp/releases"><img src="https://img.shields.io/github/v/release/souta-lab/shell-mcp" alt="Release"></a>
+</p>
+
+<p align="center"><a href="README.md">日本語版 README はこちら</a></p>
+
+## Why it feels different
+
+- **Fast.** A local round trip takes about 2 ms (measured 1.6–1.9 ms for an
+  `echo` tools/call). The server does almost nothing, so you wait for almost
+  nothing.
+- **It does not eat your context.** One tool definition, two lines of
+  description. Compare that with making the model read 30 tool schemas
+  before it can start on the actual problem.
+- **Exit code and stderr come back as they are.** Nothing is merged, nothing
+  is swallowed. The model can tell for itself whether a command failed.
+- **No 3-second cutoff.** `timeoutMs` is yours to set, with no hard maximum;
+  `0` means unlimited. A long build finishes in a single call.
+- **Parallel by default.** Stateless, with no lock around execution. Three
+  concurrent `sleep 2` calls came back in about 2 seconds of wall time.
+- **Private by construction.** Fully self-hosted, with no third-party relay
+  in the path, so your commands and their output never flow through someone
+  else's server. No telemetry either.
+- **Small enough to read before you trust it.** One tool, one binary,
+  minimal dependencies, roughly 1,400 lines of Rust in a single file.
+- **Free, completely.** MIT licensed, no usage fees. It runs inside the
+  Gemini or Claude plan you already have.
+- **Starts anywhere in one command.** Linux, Windows and macOS, with
+  prebuilt binaries bundled: `npx shell-mcp-rust`. On Windows the default
+  shell is `cmd.exe`; pass `shell: "pwsh"` if you want PowerShell.
+
+No games about security, either. The inside is full permissions from the
+start, and the defense sits at the entrance: OAuth 2.1 + PKCE, a Bearer
+token, and exposure through a tunnel. That is the whole of this tool's
+"safety" story.
+
+## Measured comparison with Desktop Commander
+
+Tested side by side on the same machine (`s0u7a-optiplex3060`), running an
+environment check, an error-output + exit-code check (exit code `42`), and a
+4-second wait command against both servers at the same time:
+
+| Aspect | shell-mcp | Desktop Commander |
+|--------|-----------|-------------------|
+| Output structure | stdout and stderr fully separated | stdout and stderr mixed together |
+| Exit code | Returned explicitly (`42` came back exactly) | Not returned (success/failure is ambiguous) |
+| Commands over ~3s | Completes in one call when `timeoutMs` is set (the 4s command took a single round trip) | Cut off at ~3s; the result has to be fetched again in extra round trips |
+| Execution environment | `cwd` and `env` are direct parameters | Not specifiable (needs `cd` / variable definitions in every command) |
+| Overhead / token cost | ~1–2 ms per call; one tiny tool definition, nothing to deliberate over | ~20 ms per call; many tools with long descriptions |
+| Extras | Shell execution only, on purpose | Interactive sessions, image viewing, PDF/Office editing |
+
+
+## Why one tool, and why bash
+
+- **It rides the model's training distribution.** Instead of making the model
+  interpret 30 bespoke tool schemas, shell-mcp leans on what the model has
+  already been drilled on in pretraining and RL: bash and the standard CLI
+  toolbox (`rg`, `jq`, `tmux`, `systemd-run --user`, …). Accuracy and speed
+  both jump when the interface is the one the model already knows best.
+- **Composability is on another level.** A dedicated toolset turns
+  "search → read → transform → verify" into several round trips. A single
+  shell compresses that into one turn of pipes and one-liners. Long-lived
+  processes are likewise delegated to systemd or tmux instead of a bespoke
+  session manager, which fits how the OS already operates them.
+- **The tool refuses to act smart.** Thick abstractions that cut commands off
+  at 3 seconds, mix stdout and stderr, or swallow the exit code become a
+  handicap for a strong model. shell-mcp stays a thin primitive: stdout,
+  stderr and the exit code pass through transparently (up to a 16 MiB
+  retention floor), so control stays 100% with the model. Avoiding huge
+  outputs is the caller's job — narrow with `head` or `rg` — and that
+  separation of responsibilities is deliberate.
 
 ## ⚠️ Maximum permissions, by design
 
@@ -44,41 +118,6 @@ Behavior:
 - The result is a text block containing stdout, stderr, the exit code (or
   signal), duration in ms, and the `timed_out` / `truncated` flags. A non-zero
   exit code is **not** an MCP error; a spawn failure is.
-
-## Why one tool, and why bash
-
-- **It rides the model's training distribution.** Instead of making the model
-  interpret 30 bespoke tool schemas, shell-mcp leans on what the model has
-  already been drilled on in pretraining and RL: bash and the standard CLI
-  toolbox (`rg`, `jq`, `tmux`, `systemd-run --user`, …). Accuracy and speed
-  both jump when the interface is the one the model already knows best.
-- **Composability is on another level.** A dedicated toolset turns
-  "search → read → transform → verify" into several round trips. A single
-  shell compresses that into one turn of pipes and one-liners. Long-lived
-  processes are likewise delegated to systemd or tmux instead of a bespoke
-  session manager, which fits how the OS already operates them.
-- **The tool refuses to act smart.** Thick abstractions that cut commands off
-  at 3 seconds, mix stdout and stderr, or swallow the exit code become a
-  handicap for a strong model. shell-mcp stays a thin primitive: stdout,
-  stderr and the exit code pass through transparently (up to a 16 MiB
-  retention floor), so control stays 100% with the model. Avoiding huge
-  outputs is the caller's job — narrow with `head` or `rg` — and that
-  separation of responsibilities is deliberate.
-
-## Measured comparison with Desktop Commander
-
-Tested side by side on the same machine (`s0u7a-optiplex3060`), running an
-environment check, an error-output + exit-code check (exit code `42`), and a
-4-second wait command against both servers at the same time:
-
-| Aspect | shell-mcp | Desktop Commander |
-|--------|-----------|-------------------|
-| Output structure | stdout and stderr fully separated | stdout and stderr mixed together |
-| Exit code | Returned explicitly (`42` came back exactly) | Not returned (success/failure is ambiguous) |
-| Commands over ~3s | Completes in one call when `timeoutMs` is set (the 4s command took a single round trip) | Cut off at ~3s; the result has to be fetched again in extra round trips |
-| Execution environment | `cwd` and `env` are direct parameters | Not specifiable (needs `cd` / variable definitions in every command) |
-| Overhead / token cost | ~1–2 ms per call; one tiny tool definition, nothing to deliberate over | ~20 ms per call; many tools with long descriptions |
-| Extras | Shell execution only, on purpose | Interactive sessions, image viewing, PDF/Office editing |
 
 ## Run
 
@@ -124,6 +163,10 @@ SHELL_MCP_TOKEN=change-me SHELL_MCP_CLOUDFLARE_TUNNEL=1 npx shell-mcp-rust
   must be re-registered each time. Fine for trying it out; for daily use,
   prefer Tailscale Funnel or a named tunnel (account-linked, out of scope
   here).
+
+The transport is stateless Streamable HTTP. The logo is served at
+`/icon.svg` and `/icon-512.png` and included as `serverInfo.icons` in the
+MCP initialize response, so connector lists can show it.
 
 ## Configuration
 
@@ -219,6 +262,12 @@ Expose `http://127.0.0.1:3000` through your tunnel/reverse proxy at
 5. On the authorize page that opens, paste the **owner password**
    (`SHELL_MCP_OWNER_PASSWORD`, or `SHELL_MCP_TOKEN` if the former is unset).
 6. After it connects, ordinary chats and Gemini Tasks can call `run_shell`.
+
+> **Long commands (measured):** however long you set the server-side
+> `timeoutMs`, Gemini's own client-side HTTP timeout (roughly 2–3 minutes)
+> can cut in first with `DEADLINE_EXCEEDED`. Keep one command within
+> 60–90 seconds, or hand heavy work to `systemd-run --user` / `nohup ... &`
+> and come back to read the log.
 
 ## Gemini CLI / Antigravity (agy) setup
 
