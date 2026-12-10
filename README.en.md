@@ -93,7 +93,8 @@ SHELL_MCP_TOKEN=change-me ./target/release/shell-mcp
 | `PORT`                        | `3000`      | HTTP listen port.                                                       |
 | `SHELL_MCP_TOKEN`             | unset       | Static Bearer token accepted by `/mcp`. **CLI clients only** — the web (Gemini) route never depends on it. Also the fallback owner password. |
 | `SHELL_MCP_OWNER_PASSWORD`    | falls back to `SHELL_MCP_TOKEN` | Password asked on the OAuth authorize page. |
-| `SHELL_MCP_STATE_FILE`        | `~/.local/state/shell-mcp/state.json` | Where dynamically registered OAuth clients and refresh tokens are persisted (file mode `0600`). |
+| `SHELL_MCP_STATE_FILE`        | `~/.local/state/shell-mcp/state.json` | Where dynamically registered OAuth clients, refresh tokens and access tokens are persisted (file mode `0600`). |
+| `SHELL_MCP_ACCESS_TOKEN_TTL_SECS` | `2592000` | Access token lifetime in seconds (default: 30 days). |
 | `SHELL_MCP_PUBLIC_URL`        | derived from `X-Forwarded-Proto`/`X-Forwarded-Host`/`Host` headers | Public base URL (issuer) used in OAuth metadata and redirects. Set this when behind a proxy/tunnel. |
 | `SHELL_MCP_DEFAULT_TIMEOUT_MS`| `120000`    | Default `timeoutMs` for `run_shell`.                                    |
 
@@ -110,7 +111,8 @@ built-in authorization server:
   `POST /authorize` verifies it and redirects back with an authorization code
   (10 minutes, single use, PKCE-bound).
 - `POST /token` — `authorization_code` (with PKCE S256/plain) and
-  `refresh_token` (rotating) grants. Access tokens live 1 hour.
+  `refresh_token` (rotating) grants. Access tokens live 30 days by default
+  (`SHELL_MCP_ACCESS_TOKEN_TTL_SECS`).
 
 There are **no fixed credentials on the web route**: no pre-provisioned
 `client_id` / `client_secret` exists or is needed. Web clients such as Gemini
@@ -118,13 +120,15 @@ register themselves at runtime through Dynamic Client Registration, then use
 the `authorization_code` + PKCE flow, with rotating refresh tokens.
 
 To keep those registrations alive across restarts, **dynamically registered
-clients and refresh tokens are persisted to disk** in the state file
-(`SHELL_MCP_STATE_FILE`, default `~/.local/state/shell-mcp/state.json`,
-written with mode `0600`). Restarting the server therefore does **not** break
-a web connector: the registration survives, and the client silently exchanges
-its refresh token for a new access token. Only authorization codes and
-access tokens are memory-only (codes live 10 minutes; access tokens 1 hour,
-after which the refresh-token path issues a new pair).
+clients, refresh tokens and access tokens are persisted to disk** in the
+state file (`SHELL_MCP_STATE_FILE`, default
+`~/.local/state/shell-mcp/state.json`, written with mode `0600`). Restarting
+the server therefore does **not** break a web connector: the registration
+survives and the access token keeps working — which matters, because some
+clients (Gemini's web connector) do not silently refresh on a `401` and
+would otherwise demand a full re-authorization after every restart. Expired
+access tokens are dropped when the state is loaded. Only authorization
+codes are memory-only (they live 10 minutes anyway).
 
 The static `SHELL_MCP_TOKEN` is an auxiliary shortcut for CLI clients only;
 nothing on the web route assumes it. Unauthenticated `/mcp` requests get a

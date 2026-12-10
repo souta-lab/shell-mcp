@@ -96,7 +96,8 @@ transport は Streamable HTTP で stateless。アイコンは `/icon.svg` と `/
 | `PORT` | `3000` | HTTP の待ち受けポート。 |
 | `SHELL_MCP_TOKEN` | 未設定 | `/mcp` が受け付ける静的 Bearer トークン。**CLI クライアント専用**で、Web（Gemini）側の経路はこれに依存しない。オーナーパスワードのフォールバックにもなる。 |
 | `SHELL_MCP_OWNER_PASSWORD` | `SHELL_MCP_TOKEN` にフォールバック | OAuth の認可ページで聞かれるパスワード。 |
-| `SHELL_MCP_STATE_FILE` | `~/.local/state/shell-mcp/state.json` | 動的登録された OAuth クライアントと refresh token の保存先（ファイル権限 `0600`）。 |
+| `SHELL_MCP_STATE_FILE` | `~/.local/state/shell-mcp/state.json` | 動的登録された OAuth クライアントと refresh token と access token の保存先（ファイル権限 `0600`）。 |
+| `SHELL_MCP_ACCESS_TOKEN_TTL_SECS` | `2592000` | アクセストークンの寿命（秒）。既定は30日。 |
 | `SHELL_MCP_PUBLIC_URL` | `X-Forwarded-Proto`／`X-Forwarded-Host`／`Host` ヘッダから導出 | OAuth のメタデータとリダイレクトに使う公開ベース URL（issuer）。プロキシ／トンネル越しなら設定しておく。 |
 | `SHELL_MCP_DEFAULT_TIMEOUT_MS` | `120000` | `run_shell` の `timeoutMs` の既定値。 |
 
@@ -112,7 +113,7 @@ transport は Streamable HTTP で stateless。アイコンは `/icon.svg` と `/
 
 Web 側の経路に**固定クレデンシャルは存在しない**。事前に用意した `client_id` / `client_secret` は無いし、要らない。Gemini みたいな Web クライアントは接続時に DCR で自分を動的登録して、認可コード＋PKCE フローで入り、refresh token はローテーションする。
 
-登録が再起動で飛ばないように、**動的登録されたクライアントと refresh token は state ファイルに永続化**してある（`SHELL_MCP_STATE_FILE`、既定 `~/.local/state/shell-mcp/state.json`、権限 `0600` で書き込み）。だからサーバを再起動しても Web コネクタは切れない。登録は残るし、クライアントは refresh token で新しいアクセストークンを黙って取り直す。メモリだけに置くのは認可コードとアクセストークンだけ（コードは10分、アクセストークンは1時間で切れて、切れたら refresh 側で新しいペアが出る）。
+登録が再起動で飛ばないように、**動的登録されたクライアントと refresh token と access token は state ファイルに永続化**してある（`SHELL_MCP_STATE_FILE`、既定 `~/.local/state/shell-mcp/state.json`、権限 `0600` で書き込み）。だからサーバを再起動しても Web コネクタは切れない。登録もトークンもそのまま残る。access token の寿命は既定で30日（`SHELL_MCP_ACCESS_TOKEN_TTL_SECS` で変更可）で、期限切れは読み込み時に捨てる。Gemini の Web コネクタみたいに、401 を受けても黙って refresh せず再認可に倒れるクライアントがいるから、access token まで永続化しておくのが効く。メモリだけに置くのは認可コードだけ（10分で切れる使い捨て）。
 
 静的 `SHELL_MCP_TOKEN` は CLI クライアント専用の補助。Web 側はこれを前提にしていない。未認証の `/mcp` は、MCP の OAuth 仕様どおり `401` + `WWW-Authenticate: Bearer resource_metadata="…"` ヘッダで返す。
 

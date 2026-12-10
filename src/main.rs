@@ -29,7 +29,7 @@ const ICON_SVG: &str = include_str!("../assets/logo.svg");
 const ICON_PNG_512: &[u8] = include_bytes!("../assets/icon-512.png");
 const MAX_OUTPUT_PER_STREAM: usize = 16 * 1024 * 1024; // 16 MiB retained per stream
 const CODE_TTL_SECS: u64 = 600; // 10 minutes
-const ACCESS_TTL_SECS: u64 = 3600; // 1 hour
+const DEFAULT_ACCESS_TTL_SECS: u64 = 2_592_000; // 30 days
 
 // ---------------------------------------------------------------- config
 
@@ -39,6 +39,7 @@ struct Config {
     owner_password: Option<String>,
     public_url: Option<String>,
     default_timeout_ms: u64,
+    access_token_ttl_secs: u64,
     state_file: PathBuf,
 }
 
@@ -83,6 +84,10 @@ impl Config {
                 .ok()
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(120_000),
+            access_token_ttl_secs: std::env::var("SHELL_MCP_ACCESS_TOKEN_TTL_SECS")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(DEFAULT_ACCESS_TTL_SECS),
             state_file: state_file_from_env(),
         }
     }
@@ -111,7 +116,7 @@ struct AuthCode {
     expires_at: u64,
 }
 
-#[allow(dead_code)]
+#[derive(Clone, Serialize, Deserialize)]
 struct AccessToken {
     client_id: String,
     expires_at: u64,
@@ -125,14 +130,18 @@ struct OAuthStore {
     refresh_tokens: HashMap<String, String>, // refresh token -> client_id
 }
 
-/// What survives a restart: dynamically registered clients and refresh
-/// tokens. Authorization codes and access tokens stay in memory only;
-/// a client whose access token died with the process simply uses its
-/// persisted refresh token to get a new one.
+/// What survives a restart: dynamically registered clients, refresh
+/// tokens and access tokens. Access tokens are persisted because some
+/// clients (Gemini's web connector) do not silently refresh on a 401 —
+/// losing them on restart would force a full re-authorization. Expired
+/// access tokens are dropped when the state is loaded. Only short-lived
+/// authorization codes stay in memory.
 #[derive(Serialize, Deserialize, Default)]
 struct PersistedState {
     clients: Vec<Client>,
     refresh_tokens: HashMap<String, String>,
+    #[serde(default)]
+    access_tokens: HashMap<String, AccessToken>,
 }
 
 impl OAuthStore {
@@ -145,10 +154,17 @@ impl OAuthStore {
                         store.clients.insert(c.client_id.clone(), c);
                     }
                     store.refresh_tokens = p.refresh_tokens;
+                    let now = unix_now();
+                    store.access_tokens = p
+                        .access_tokens
+                        .into_iter()
+                        .filter(|(_, at)| at.expires_at > now)
+                        .collect();
                     eprintln!(
-                        "shell-mcp: loaded {} client(s), {} refresh token(s) from {}",
+                        "shell-mcp: loaded {} client(s), {} refresh token(s), {} access token(s) from {}",
                         store.clients.len(),
                         store.refresh_tokens.len(),
+                        store.access_tokens.len(),
                         path.display()
                     );
                 }
@@ -172,9 +188,16 @@ impl OAuthStore {
 fn persist_state(st: &AppState) {
     let snapshot = {
         let store = st.oauth.lock().unwrap();
+        let now = unix_now();
         PersistedState {
             clients: store.clients.values().cloned().collect(),
             refresh_tokens: store.refresh_tokens.clone(),
+            access_tokens: store
+                .access_tokens
+                .iter()
+                .filter(|(_, at)| at.expires_at > now)
+                .map(|(t, at)| (t.clone(), at.clone()))
+                .collect(),
         }
     };
     let path = &st.cfg.state_file;
@@ -658,25 +681,28 @@ fn client_credentials(headers: &HeaderMap, p: &TokenParams) -> (Option<String>, 
 fn issue_tokens(st: &AppState, client_id: &str) -> Value {
     let access = random_token();
     let refresh = random_token();
+    let ttl = st.cfg.access_token_ttl_secs;
     {
         let mut store = st.oauth.lock().unwrap();
         store.access_tokens.insert(
             access.clone(),
             AccessToken {
                 client_id: client_id.to_string(),
-                expires_at: unix_now() + ACCESS_TTL_SECS,
+                expires_at: unix_now() + ttl,
             },
         );
         store
             .refresh_tokens
             .insert(refresh.clone(), client_id.to_string());
     }
-    // The new refresh token must survive restarts (rotation included).
+    // The new pair must survive restarts (rotation included): some
+    // clients treat a dead access token as "re-authorize from scratch",
+    // so both tokens are persisted, not just the refresh token.
     persist_state(st);
     json!({
         "access_token": access,
         "token_type": "Bearer",
-        "expires_in": ACCESS_TTL_SECS,
+        "expires_in": ttl,
         "refresh_token": refresh,
     })
 }
@@ -1070,12 +1096,63 @@ mod tests {
         let state = PersistedState {
             clients: vec![client],
             refresh_tokens: refresh,
+            access_tokens: HashMap::new(),
         };
         let text = serde_json::to_string(&state).unwrap();
         let back: PersistedState = serde_json::from_str(&text).unwrap();
         assert_eq!(back.clients.len(), 1);
         assert_eq!(back.clients[0].client_id, "cid");
         assert_eq!(back.clients[0].redirect_uris[0], "https://example.com/cb");
+        assert_eq!(back.refresh_tokens.get("rtok").map(|s| s.as_str()), Some("cid"));
+    }
+
+    #[test]
+    fn access_tokens_survive_reload_and_expired_ones_are_dropped() {
+        // Simulate: tokens are issued, persisted, and the process restarts
+        // (state file is loaded again). A still-valid access token must be
+        // usable afterwards; an expired one must be gone.
+        let now = unix_now();
+        let mut access = HashMap::new();
+        access.insert(
+            "still-valid".to_string(),
+            AccessToken {
+                client_id: "cid".to_string(),
+                expires_at: now + 3600,
+            },
+        );
+        access.insert(
+            "already-expired".to_string(),
+            AccessToken {
+                client_id: "cid".to_string(),
+                expires_at: now.saturating_sub(1),
+            },
+        );
+        let state = PersistedState {
+            clients: vec![],
+            refresh_tokens: HashMap::new(),
+            access_tokens: access,
+        };
+        let path = std::env::temp_dir().join(format!(
+            "shell-mcp-test-state-{}.json",
+            std::process::id()
+        ));
+        std::fs::write(&path, serde_json::to_string(&state).unwrap()).unwrap();
+        let store = OAuthStore::load(&path);
+        let _ = std::fs::remove_file(&path);
+        assert!(store.access_tokens.contains_key("still-valid"));
+        assert!(!store.access_tokens.contains_key("already-expired"));
+        let at = &store.access_tokens["still-valid"];
+        assert_eq!(at.client_id, "cid");
+        assert!(at.expires_at > unix_now());
+    }
+
+    #[test]
+    fn old_state_file_without_access_tokens_still_loads() {
+        // State files written before access-token persistence have no
+        // `access_tokens` key; serde defaults must keep them readable.
+        let text = r#"{"clients":[],"refresh_tokens":{"rtok":"cid"}}"#;
+        let back: PersistedState = serde_json::from_str(text).unwrap();
+        assert!(back.access_tokens.is_empty());
         assert_eq!(back.refresh_tokens.get("rtok").map(|s| s.as_str()), Some("cid"));
     }
 
