@@ -154,6 +154,8 @@ systemctl --user enable --now shell-mcp
 5. 開いた認可ページで、**オーナーパスワード**（`SHELL_MCP_OWNER_PASSWORD`。未設定なら `SHELL_MCP_TOKEN`）を貼る。
 6. 繋がったら、通常のチャットと Gemini Tasks から `run_shell` が呼べる。
 
+> **長いコマンドの注意（実測）**: サーバ側の `timeoutMs` を長くしても、Gemini 側クライアントの HTTP タイムアウト（2〜3分程度）が先に切れて `DEADLINE_EXCEEDED` になることがある。1コマンドは60〜90秒以内に収めるか、重い処理は `systemd-run --user` や `nohup ... &` で逃がしてログを読みに戻る運用が安定する。
+
 ## Gemini CLI / Antigravity（agy）の設定
 
 `~/.gemini/settings.json`（user スコープ）に足す。
