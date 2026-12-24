@@ -214,6 +214,11 @@ curl -s -X POST http://127.0.0.1:3000/mcp \
   -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"run_shell","arguments":{"command":"echo hello"}}}'
 ```
 
+## 関連リンク
+
+- [shell-mcp の紹介記事](https://s0u7a.net/blog/shell-mcp) — 開発の背景と使い方をまとめた記事
+- [s0u7a.net ツール集](https://s0u7a.net/tools) — ブラウザ完結の無料 Web ツール集（作者の他プロジェクト）
+
 ## ライセンス
 
 MIT。[LICENSE](LICENSE) を参照。
