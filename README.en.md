@@ -81,14 +81,14 @@ environment check, an error-output + exit-code check (exit code `42`), and a
   handicap for a strong model. shell-mcp stays a thin primitive: stdout,
   stderr and the exit code pass through transparently (up to a 16 MiB
   retention floor), so control stays 100% with the model. Avoiding huge
-  outputs is the caller's job — narrow with `head` or `rg` — and that
+  outputs is the caller's job: narrow with `head` or `rg`: and that
   separation of responsibilities is deliberate.
 
 ## ⚠️ Maximum permissions, by design
 
 `run_shell` executes arbitrary shell commands with the **full OS permissions
 of the server process**. There is **no allowlist, no sandbox, and no
-confirmation step** — that is the point of this project. Treat access to this
+confirmation step**: that is the point of this project. Treat access to this
 endpoint as equivalent to shell access to the host:
 
 - Never expose it to the open internet without TLS and the token/OAuth
@@ -121,7 +121,7 @@ Behavior:
 
 ## Run
 
-The fastest way is npx — prebuilt binaries for Linux / Windows / macOS are
+The fastest way is npx, prebuilt binaries for Linux / Windows / macOS are
 bundled in the package:
 
 ```sh
@@ -140,7 +140,7 @@ SHELL_MCP_TOKEN=change-me ./target/release/shell-mcp
 
 One environment flag makes the server bring up its own public tunnel by
 shelling out to the vendor CLI. If the CLI is missing or not logged in, the
-server logs a warning and keeps serving locally — startup never fails. The
+server logs a warning and keeps serving locally, startup never fails. The
 tunnel URL is adopted as the public base URL (OAuth issuer) unless
 `SHELL_MCP_PUBLIC_URL` is set.
 
@@ -174,7 +174,7 @@ MCP initialize response, so connector lists can show it.
 |-------------------------------|-------------|-------------------------------------------------------------------------|
 | `HOST`                        | `127.0.0.1` | HTTP listen address.                                                    |
 | `PORT`                        | `3000`      | HTTP listen port.                                                       |
-| `SHELL_MCP_TOKEN`             | unset       | Static Bearer token accepted by `/mcp`. **CLI clients only** — the web (Gemini) route never depends on it. Also the fallback owner password. |
+| `SHELL_MCP_TOKEN`             | unset       | Static Bearer token accepted by `/mcp`. **CLI clients only**: the web (Gemini) route never depends on it. Also the fallback owner password. |
 | `SHELL_MCP_OWNER_PASSWORD`    | falls back to `SHELL_MCP_TOKEN` | Password asked on the OAuth authorize page. |
 | `SHELL_MCP_STATE_FILE`        | `~/.local/state/shell-mcp/state.json` (`%LOCALAPPDATA%\shell-mcp\state.json` on Windows) | Where dynamically registered OAuth clients, refresh tokens and access tokens are persisted (file mode `0600` on Unix). |
 | `SHELL_MCP_TAILSCALE_FUNNEL`  | unset       | `1` runs `tailscale funnel --bg <port>` at startup and adopts the `*.ts.net` public URL. |
@@ -189,13 +189,13 @@ MCP initialize response, so connector lists can show it.
 either the static `SHELL_MCP_TOKEN` or an OAuth access token issued by the
 built-in authorization server:
 
-- `GET /.well-known/oauth-protected-resource` — protected resource metadata.
-- `GET /.well-known/oauth-authorization-server` — authorization server metadata.
-- `POST /register` — Dynamic Client Registration (RFC 7591).
-- `GET /authorize` — renders a form asking for the owner password;
+- `GET /.well-known/oauth-protected-resource`: protected resource metadata.
+- `GET /.well-known/oauth-authorization-server`: authorization server metadata.
+- `POST /register`: Dynamic Client Registration (RFC 7591).
+- `GET /authorize`: renders a form asking for the owner password;
   `POST /authorize` verifies it and redirects back with an authorization code
   (10 minutes, single use, PKCE-bound).
-- `POST /token` — `authorization_code` (with PKCE S256/plain) and
+- `POST /token`: `authorization_code` (with PKCE S256/plain) and
   `refresh_token` (rotating) grants. Access tokens live 30 days by default
   (`SHELL_MCP_ACCESS_TOKEN_TTL_SECS`).
 
@@ -209,7 +209,7 @@ clients, refresh tokens and access tokens are persisted to disk** in the
 state file (`SHELL_MCP_STATE_FILE`, default
 `~/.local/state/shell-mcp/state.json`, written with mode `0600`). Restarting
 the server therefore does **not** break a web connector: the registration
-survives and the access token keeps working — which matters, because some
+survives and the access token keeps working, which matters, because some
 clients (Gemini's web connector) do not silently refresh on a `401` and
 would otherwise demand a full re-authorization after every restart. Expired
 access tokens are dropped when the state is loaded. Only authorization
@@ -255,7 +255,7 @@ Expose `http://127.0.0.1:3000` through your tunnel/reverse proxy at
 2. Open <https://gemini.google.com/customize/connectors> → **+ Custom**.
 3. Set the MCP server URL to `https://your-tunnel-host.example/mcp`.
 4. Leave **Client ID** and **Client Secret** empty. A fixed Client ID/Secret
-   **cannot be used** with this server — there is nothing to fill in. Gemini
+   **cannot be used** with this server, there is nothing to fill in. Gemini
    registers itself dynamically (Dynamic Client Registration) on first
    connect, and that registration plus its refresh token are persisted in
    the state file, so the connector keeps working across server restarts.
