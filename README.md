@@ -131,11 +131,11 @@ transport は Streamable HTTP で stateless。アイコンは `/icon.svg` と `/
 
 `POST /mcp` には `Authorization: Bearer <token>` が要る。トークンは静的 `SHELL_MCP_TOKEN` か、内蔵の認可サーバが発行した OAuth アクセストークンのどっちか。
 
-- `GET /.well-known/oauth-protected-resource` — Protected Resource Metadata。
-- `GET /.well-known/oauth-authorization-server` — Authorization Server Metadata。
-- `POST /register` — 動的クライアント登録（DCR、RFC 7591）。
-- `GET /authorize` — オーナーパスワードを聞くフォームを表示。`POST /authorize` で検証して、認可コードつきでリダイレクトする（コードは10分・単回・PKCE 紐づけ）。
-- `POST /token` — `authorization_code`（PKCE S256／plain）と `refresh_token`（ローテーション）のグラント。アクセストークンの寿命は既定30日（`SHELL_MCP_ACCESS_TOKEN_TTL_SECS`）。
+- `GET /.well-known/oauth-protected-resource`: Protected Resource Metadata。
+- `GET /.well-known/oauth-authorization-server`: Authorization Server Metadata。
+- `POST /register`: 動的クライアント登録（DCR、RFC 7591）。
+- `GET /authorize`: オーナーパスワードを聞くフォームを表示。`POST /authorize` で検証して、認可コードつきでリダイレクトする（コードは10分・単回・PKCE 紐づけ）。
+- `POST /token`: `authorization_code`（PKCE S256／plain）と `refresh_token`（ローテーション）のグラント。アクセストークンの寿命は既定30日（`SHELL_MCP_ACCESS_TOKEN_TTL_SECS`）。
 
 Web 側の経路に**固定クレデンシャルは存在しない**。事前に用意した `client_id` / `client_secret` は無いし、要らない。Gemini みたいな Web クライアントは接続時に DCR で自分を動的登録して、認可コード＋PKCE フローで入り、refresh token はローテーションする。
 
@@ -216,8 +216,8 @@ curl -s -X POST http://127.0.0.1:3000/mcp \
 
 ## 関連リンク
 
-- [shell-mcp の紹介記事](https://s0u7a.net/blog/shell-mcp) — 開発の背景と使い方をまとめた記事
-- [s0u7a.net ツール集](https://s0u7a.net/tools) — ブラウザ完結の無料 Web ツール集（作者の他プロジェクト）
+- [shell-mcp の紹介記事](https://s0u7a.net/blog/shell-mcp): 開発の背景と使い方をまとめた記事
+- [s0u7a.net ツール集](https://s0u7a.net/tools): ブラウザ完結の無料 Web ツール集（作者の他プロジェクト）
 
 ## ライセンス
 
