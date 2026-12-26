@@ -4,11 +4,11 @@
 
 An MCP server with exactly one tool, `run_shell`, running with the full OS
 permissions of the server process. No allowlist, no sandbox, no confirmation
-step. Everything else is delegated to the shell you already have — bash,
+step. Everything else is delegated to the shell you already have, bash,
 `rg`, `jq`, `tmux`, `systemd-run`.
 
 - ~2 ms local round trip (measured 1.6–1.9 ms)
-- Tool definition is one tool, two lines of description — it does not eat
+- Tool definition is one tool, two lines of description: it does not eat
   your context
 - stdout and stderr separated, exit code returned as-is, no 3-second cutoff
   (`timeoutMs` is yours to set; 0 = unlimited)
@@ -28,7 +28,7 @@ SHELL_MCP_TOKEN=change-me npx shell-mcp-rust
 ```
 
 Expose it over HTTPS with a tunnel (Cloudflare Tunnel / Tailscale Funnel)
-and add it as a custom connector in Gemini web — leave Client ID/Secret
+and add it as a custom connector in Gemini web, leave Client ID/Secret
 empty; the client registers itself via DCR and you approve with the owner
 password.
 
